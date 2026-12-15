@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -359,6 +360,323 @@ def scan_rotate_cycles(sources: list[tuple[list[str], int]]) -> dict[str, np.nda
           f"{len(np.unique(cycles['episode']))} episodes from {src} in {time.time() - t0:.1f}s")
     _ROTATE_CYCLE_MEMO[memo_key] = cycles
     return cycles
+
+
+# --------------------------------------------------------------------------------------------
+# Target-aware rotate sub-steps (--target_aware_strict_rotates)
+# --------------------------------------------------------------------------------------------
+
+_S = 0.5 ** 0.5
+# ToyBlocks src/toyblocks/vecgen/symbolic/predicates.py ORI_QUATERNIONS: canonical o1..o24, (w, x, y, z), in the
+# robot-base frame like observation.state.object_pose.*. A rotate's high_level_args name its source and target.
+_ORI_QUATERNIONS = np.array([
+    [1, 0, 0, 0], [_S, 0, 0, -_S], [0, 0, 0, -1], [_S, 0, 0, _S], [_S, 0, -_S, 0], [0.5, -0.5, -0.5, -0.5],
+    [0, _S, 0, _S], [0.5, 0.5, -0.5, 0.5], [0, 0, 1, 0], [0, _S, _S, 0], [0, -1, 0, 0], [0, -_S, _S, 0],
+    [_S, 0, _S, 0], [0.5, 0.5, 0.5, -0.5], [0, -_S, 0, _S], [0.5, -0.5, 0.5, 0.5], [0.5, 0.5, -0.5, -0.5],
+    [0, 0, _S, _S], [0.5, 0.5, 0.5, 0.5], [_S, _S, 0, 0], [0.5, -0.5, 0.5, -0.5], [0, 0, _S, -_S],
+    [0.5, -0.5, -0.5, 0.5], [_S, -_S, 0, 0],
+], dtype=np.float64)
+_ROTATE_DIRS = {"ccw": 1, "cw": -1}
+# ToyBlocks src/toyblocks/vecgen/skills/rotate.py VERIFY_YAW_TOL_DEG: the expert's own "rotate done" yaw tolerance.
+ROTATE_TARGET_TOL_DEG = 15.0
+# The expert straightens onto C[ori] first when the block starts at least this far behind it (ToyBlocks
+# vecgen/skills/rotate_trajectory.py ROTATE_SPLIT_TOLERANCE_DEG / ROTATE_MIN_CORRECTION_DEG: needed turn
+# > 95 deg and correction >= 5 deg).
+_STRAIGHTEN_BEHIND_DEG = 5.0
+_RELEASE_SETTLE_FRAMES = 8  # frames after the last release before the block's end pose is read
+_GRIP_CLOSED = 0.5
+
+# small_rotation / short_straighten are only produced when their thresholds are set (classify_rotate_substeps).
+SUBSTEP_KINDS = ("ok", "aborted", "missed", "partial", "wrong_target", "no_completion", "give_up",
+                 "small_rotation", "short_straighten")
+_ROTATE_SUBSTEP_COLS = ["episode_index", "frame_index", "timestamp", "goal.action", "action.high_level_action",
+                        "action.high_level_args", "action.low_level_action", "action.gripper_position"]
+_ROTATE_SUBSTEP_MEMO: dict = {}
+
+
+def parse_rotate_args(high_level_args: str) -> tuple[str, int, int, int] | None:
+    """``(block, direction, ori, ori2)`` from ``["robot", block, "cw"|"ccw", "oN", "oM", ...]``; 0-based ori indices,
+    direction +1 = ccw. None when the args do not have that layout."""
+    try:
+        a = json.loads(high_level_args)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(a, list) or len(a) < 5 or not all(isinstance(x, str) for x in a[1:5]):
+        return None
+    block, d, o1, o2 = a[1], a[2], a[3], a[4]
+    m1, m2 = re.fullmatch(r"o(\d+)", o1), re.fullmatch(r"o(\d+)", o2)
+    if d not in _ROTATE_DIRS or not m1 or not m2:
+        return None
+    i1, i2 = int(m1.group(1)) - 1, int(m2.group(1)) - 1
+    if not (0 <= i1 < len(_ORI_QUATERNIONS) and 0 <= i2 < len(_ORI_QUATERNIONS)):
+        return None
+    return block, _ROTATE_DIRS[d], i1, i2
+
+
+def _first_element(col) -> np.ndarray:
+    """First element per row of a scalar or list column, as float64."""
+    vals = column_to_numpy(col, np.float64)
+    return vals.reshape(len(col), -1)[:, 0] if vals.size else np.zeros(len(col))
+
+
+def _rotate_substep_rows(fpath: str) -> dict[str, np.ndarray] | None:
+    """Rows of one parquet inside a high-level rotate: timestamps, labels, gripper command, parsed args and the
+    rotated block's (w, x, y, z) quaternion."""
+    names = pq.read_schema(fpath).names
+    required = ("episode_index", "frame_index", "timestamp", "action.high_level_action",
+                "action.high_level_args", "action.low_level_action", "action.gripper_position")
+    if any(c not in names for c in required):
+        return None
+    cols = [c for c in _ROTATE_SUBSTEP_COLS if c in names]
+    table = pq.read_table(fpath, columns=cols, use_threads=False, memory_map=True)
+    is_rotate = column_to_numpy(pc.fill_null(pc.equal(table["action.high_level_action"], "rotate"), False))
+    rows = np.flatnonzero(is_rotate)
+    if not len(rows):
+        return None
+    table = table.take(pa.array(rows))
+
+    args = pc.fill_null(table["action.high_level_args"], "")
+    seg_key = args
+    if "goal.action" in cols:
+        seg_key = pc.binary_join_element_wise(pc.fill_null(table["goal.action"], ""), args, "|")
+    key_enc = seg_key.combine_chunks().dictionary_encode()
+    args_enc = args.combine_chunks().dictionary_encode()
+    parsed = [parse_rotate_args(s) for s in args_enc.dictionary.to_pylist()]
+    ai = args_enc.indices.to_numpy()
+    row_block = np.array([p[0] if p else "" for p in parsed], dtype=object)[ai]
+    direction = np.array([p[1] if p else 0 for p in parsed], dtype=np.int8)[ai]
+    ori = np.array([p[2] if p else -1 for p in parsed], dtype=np.int16)[ai]
+    ori2 = np.array([p[3] if p else -1 for p in parsed], dtype=np.int16)[ai]
+
+    quat = np.full((len(rows), 4), np.nan)
+    pose_cols = {b: f"{_OBJECT_POSE_PREFIX}{b}" for b in set(row_block.tolist())
+                 if b and f"{_OBJECT_POSE_PREFIX}{b}" in names}
+    if pose_cols:
+        poses = pq.read_table(fpath, columns=list(pose_cols.values()), use_threads=False, memory_map=True)
+        for block, col_name in pose_cols.items():
+            sel = np.flatnonzero(row_block == block)
+            col = poses[col_name].take(pa.array(rows[sel]))
+            valid = column_to_numpy(pc.is_valid(col))
+            if valid.any():
+                quat[sel[valid]] = column_to_numpy(col.filter(pa.array(valid)), np.float64)[:, 3:7]
+
+    lows = pc.fill_null(table["action.low_level_action"], "")
+    return {
+        "episode": column_to_numpy(table["episode_index"]).astype(np.int64),
+        "frame": column_to_numpy(table["frame_index"]).astype(np.int64),
+        "timestamp": column_to_numpy(table["timestamp"]).astype(np.float64),
+        "key": _stable_hash(key_enc.dictionary.to_pylist())[key_enc.indices.to_numpy()],
+        "start": column_to_numpy(pc.equal(lows, "rotate_start_traj")).astype(bool),
+        "retract": column_to_numpy(pc.equal(lows, "rotate_retract_traj")).astype(bool),
+        "grip": _first_element(table["action.gripper_position"]),
+        "direction": direction, "ori": ori, "ori2": ori2, "quat": quat,
+    }
+
+
+def _yaw(q0: np.ndarray, q1: np.ndarray) -> float:
+    return float(z_rotation_deg(np.asarray(q0, np.float64), np.asarray(q1, np.float64)))
+
+
+def _classify_command(q: np.ndarray, grip: np.ndarray, start: np.ndarray, retract: np.ndarray,
+                      direction: int, ori: int, ori2: int, tol: float, min_rotation: float | None = None,
+                      straighten_max_short: float | None = None) -> tuple[list[tuple[int, int]], list[int], bool]:
+    """Sub-steps of one rotate command as (first, last) local rows, their kind codes, and whether it gave up.
+
+    Sub-steps end at each completion (last row of a ``rotate_retract_traj`` run, the frame ``--pause_on_attempt``
+    labels -1) and also start at each switch into ``rotate_start_traj`` (an aborted approach has no completion).
+    A sub-step should turn the block to the next alignment in the commanded direction: C[ori] when it starts at
+    least _STRAIGHTEN_BEHIND_DEG behind it (the expert's straighten step), else C[ori2].
+
+    Stricter rules for a memoryless policy, each off when its threshold is None, turn an otherwise ok sub-step into:
+    ``small_rotation`` when the block turned less than ``min_rotation`` deg in the commanded direction (a tiny twist
+    looks like doing nothing, and the straightenings it removes sit right next to the straighten / turn boundary);
+    ``short_straighten`` when a straighten ends more than ``straighten_max_short`` deg short of C[ori] (its end pose
+    would still ask for another straighten).
+    """
+    n = len(q)
+    completion = retract & ~np.r_[retract[1:], False]
+    rise = start & ~np.r_[False, start[:-1]]
+    # A rise opens a new sub-step only when the current one already had its own (the earlier approach was aborted);
+    # the gripper-open rows before a sub-step's first approach belong to it.
+    bounds, seen_rise = [0], False
+    for i in np.flatnonzero(rise | completion).tolist():
+        if rise[i]:
+            if seen_rise and bounds[-1] != i:
+                bounds.append(i)
+            seen_rise = True
+        if completion[i] and i + 1 < n:
+            bounds.append(i + 1)
+            seen_rise = False
+    spans = [(a, b - 1) for a, b in zip(bounds, bounds[1:] + [n])]
+    c1, c2 = _ORI_QUATERNIONS[ori], _ORI_QUATERNIONS[ori2]
+    give_up = abs(_yaw(q[-1], c2)) > tol
+    closed = grip >= _GRIP_CLOSED
+    kinds = []
+    for a, b in spans:
+        if give_up:
+            kinds.append(SUBSTEP_KINDS.index("give_up"))
+            continue
+        shut = np.flatnonzero(closed[a:b + 1])
+        if not len(shut):
+            kinds.append(SUBSTEP_KINDS.index("aborted"))
+            continue
+        if not completion[b]:
+            kinds.append(SUBSTEP_KINDS.index("no_completion"))
+            continue
+        psi = _yaw(c1, q[a]) * direction                  # + = already ahead of C[ori] in the commanded direction
+        straighten = psi <= -_STRAIGHTEN_BEHIND_DEG
+        sub = c1 if straighten else c2
+        read = min(a + int(shut[-1]) + 1 + _RELEASE_SETTLE_FRAMES, b)
+        intended, turn, resid = abs(_yaw(q[a], sub)), abs(_yaw(q[a], q[read])), abs(_yaw(q[read], sub))
+        if resid <= tol and (intended < _STRAIGHTEN_BEHIND_DEG or turn >= 0.5 * intended):
+            kind = "ok"
+            if min_rotation is not None and _yaw(q[a], q[read]) * direction < min_rotation:
+                kind = "small_rotation"
+            elif straighten_max_short is not None and straighten and \
+                    _yaw(sub, q[read]) * direction < -straighten_max_short:
+                kind = "short_straighten"
+        elif straighten and abs(_yaw(q[read], c2)) <= tol:
+            kind = "wrong_target"                         # started behind but went straight to C[ori2]
+        elif turn < _STRAIGHTEN_BEHIND_DEG:
+            kind = "missed"
+        else:
+            kind = "partial"
+        kinds.append(SUBSTEP_KINDS.index(kind))
+    return spans, kinds, give_up
+
+
+def classify_rotate_substeps(rows: dict[str, np.ndarray], tol: float = ROTATE_TARGET_TOL_DEG,
+                             min_rotation: float | None = None,
+                             straighten_max_short: float | None = None) -> dict[str, np.ndarray]:
+    """Per rotate sub-step: episode, first / last timestamp, kind code (index into SUBSTEP_KINDS).
+
+    Commands are runs of consecutive frames with the same (goal.action, high_level_args), stitched across files as in
+    :func:`rotate_cycles_from_rows`. Commands whose args do not name ``ori`` / ``ori2`` or whose block pose is missing
+    are not classified (counted in ``n_unparsed``) and keep all their rows.
+    """
+    out = {"episode": [], "t_first": [], "t_last": [], "kind": []}
+    n_cmd = n_unparsed = n_give_up = 0
+    if len(rows.get("episode", ())):
+        order = np.lexsort((rows["frame"], rows["episode"]))
+        r = {k: v[order] for k, v in rows.items()}
+        ep, frame, key = r["episode"], r["frame"], r["key"]
+        new_seg = np.ones(len(ep), dtype=bool)
+        new_seg[1:] = (ep[1:] != ep[:-1]) | (key[1:] != key[:-1]) | (frame[1:] != frame[:-1] + 1)
+        firsts = np.flatnonzero(new_seg)
+        for a, b in zip(firsts, np.r_[firsts[1:], len(ep)]):
+            n_cmd += 1
+            sl = slice(a, b)
+            q = r["quat"][sl]
+            if r["direction"][a] == 0 or r["ori"][a] < 0 or not np.isfinite(q).all():
+                n_unparsed += 1
+                continue
+            spans, kinds, give_up = _classify_command(q, r["grip"][sl], r["start"][sl], r["retract"][sl],
+                                                      int(r["direction"][a]), int(r["ori"][a]), int(r["ori2"][a]), tol,
+                                                      min_rotation, straighten_max_short)
+            n_give_up += give_up
+            for (s, e), k in zip(spans, kinds):
+                out["episode"].append(int(ep[a]))
+                out["t_first"].append(float(r["timestamp"][a + s]))
+                out["t_last"].append(float(r["timestamp"][a + e]))
+                out["kind"].append(k)
+    return {"episode": np.asarray(out["episode"], dtype=np.int64),
+            "t_first": np.asarray(out["t_first"], dtype=np.float64),
+            "t_last": np.asarray(out["t_last"], dtype=np.float64),
+            "kind": np.asarray(out["kind"], dtype=np.int8),
+            "counts": np.array([n_cmd, n_unparsed, n_give_up], dtype=np.int64)}
+
+
+def scan_rotate_substeps(sources: list[tuple[list[str], int]], tol: float = ROTATE_TARGET_TOL_DEG,
+                         min_rotation: float | None = None,
+                         straighten_max_short: float | None = None) -> dict[str, np.ndarray]:
+    """Rotate sub-steps over all parquet sources (episode ids offset per source like the dataset's), cached like
+    :func:`scan_rotate_cycles`. ``min_rotation`` / ``straighten_max_short``: see :func:`_classify_command`."""
+    rules = (None if min_rotation is None else float(min_rotation),
+             None if straighten_max_short is None else float(straighten_max_short))
+    memo_key = (tuple((tuple(files), int(offset)) for files, offset in sources), float(tol), rules)
+    if memo_key in _ROTATE_SUBSTEP_MEMO:
+        return _ROTATE_SUBSTEP_MEMO[memo_key]
+    t0 = time.time()
+    n_files = sum(len(files) for files, _ in sources)
+    n_workers = max(1, min(int(os.environ.get("FRANKA_EPISODE_READ_WORKERS", "32")), n_files or 1))
+
+    def scan():
+        parts = []
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            for files, offset in sources:
+                for part in pool.map(_rotate_substep_rows, files):
+                    if part is not None:
+                        part["episode"] = part["episode"] + offset
+                        parts.append(part)
+        if not parts:
+            return classify_rotate_substeps({}, tol, *rules)
+        return classify_rotate_substeps({k: np.concatenate([p[k] for p in parts]) for k in parts[0]}, tol, *rules)
+
+    use_cache = os.environ.get("FRANKA_EPISODE_CACHE", "1") not in ("0", "false", "False") and n_files > 0
+    if not use_cache:
+        substeps, src = scan(), f"{n_files} files"
+    else:
+        cache_dir = Path(os.environ.get("FRANKA_EPISODE_CACHE_DIR", "/tmp/franka_episode_groups"))
+        all_files = [f for files, _ in sources for f in files]
+        prefix = _cache_prefix(all_files, ["rotate_substeps", float(tol), [o for _, o in sources], list(rules)], set(),
+                               "rotate_substeps")
+        cache_path = cache_dir / f"{prefix}.npz"
+        with _exclusive(cache_dir / f"{prefix}.lock"):
+            exists = cache_path.exists() and cache_path.stat().st_size
+            if exists and (_job_id() or cache_path.stat().st_mtime >= t0):
+                with np.load(cache_path) as cached:
+                    substeps, src = {k: cached[k] for k in cached.files}, f"cache {cache_path.name}"
+            else:
+                substeps, src = scan(), f"{n_files} files"
+                tmp = f"{cache_path}.tmp"
+                with open(tmp, "wb") as fh:
+                    np.savez(fh, **substeps)
+                os.replace(tmp, cache_path)
+
+    n_cmd, n_unparsed, n_give_up = (int(x) for x in substeps["counts"])
+    kinds = np.bincount(substeps["kind"], minlength=len(SUBSTEP_KINDS)) if len(substeps["kind"]) else \
+        np.zeros(len(SUBSTEP_KINDS), int)
+    print(f"[FrankaDataset] rotate sub-step scan: {n_cmd} rotate commands ({n_unparsed} without ori/ori2 or block pose,"
+          f" kept; {n_give_up} give-ups), {len(substeps['kind'])} sub-steps: "
+          + ", ".join(f"{k}={int(c)}" for k, c in zip(SUBSTEP_KINDS, kinds) if c)
+          + f" from {src} in {time.time() - t0:.1f}s")
+    _ROTATE_SUBSTEP_MEMO[memo_key] = substeps
+    return substeps
+
+
+def bad_rotate_spans_by_episode(substeps: dict[str, np.ndarray]) -> dict[int, list[tuple[float, float]]]:
+    """``{episode: [(t_first, t_last), ...]}`` of every sub-step whose kind is not ``ok``."""
+    spans: dict[int, list[tuple[float, float]]] = {}
+    bad = np.flatnonzero(substeps["kind"] != SUBSTEP_KINDS.index("ok"))
+    for i in bad.tolist():
+        spans.setdefault(int(substeps["episode"][i]), []).append(
+            (float(substeps["t_first"][i]), float(substeps["t_last"][i])))
+    return spans
+
+
+def bad_rotate_start_mask(timestamps: np.ndarray, spans: list[tuple[float, float]], horizon: int,
+                          switches: np.ndarray | None = None) -> np.ndarray:
+    """Rows of one episode that must not start a training window: the bad sub-steps' rows, plus earlier starts whose
+    ``horizon``-long action chunk would reach into them.
+
+    With ``switches`` (``--pause_on_attempt`` completion rows, where every chunk is frozen) a chunk never crosses a
+    switch, so the look-back stops after the last switch before the span.
+    """
+    ts = np.asarray(timestamps, dtype=np.float64)
+    mask = np.zeros(len(ts), dtype=bool)
+    sw = np.sort(np.asarray(switches, dtype=np.int64)) if switches is not None and len(switches) else None
+    for t_first, t_last in spans:
+        rows = np.flatnonzero((ts >= t_first - 1e-6) & (ts <= t_last + 1e-6))
+        if not len(rows):
+            continue
+        first, last = int(rows[0]), int(rows[-1])
+        lo = first - horizon + 1
+        if sw is not None:
+            k = int(np.searchsorted(sw, first, side="left")) - 1
+            if k >= 0:
+                lo = max(lo, int(sw[k]) + 1)
+        mask[max(0, lo): last + 1] = True
+    return mask
 
 
 class DropSmallRotateEpisodes(DatasetFilter):

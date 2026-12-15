@@ -173,6 +173,13 @@ def main():
     parser.add_argument("--filter_small_rotates", type=float, nargs="?", const=10.0, default=None, metavar="DEG",
                         help="Drop episodes with any rotate cycle that turns the block less than DEG about z "
                              "(failed rotate attempts). Bare flag uses 10. Applied to train and val.")
+    parser.add_argument("--target_aware_strict_rotates", action="store_true",
+                        help="Never start a training window in a failed rotate sub-step (aborted approach, missed "
+                             "grasp, partial turn, wrong target, a command that never reaches its recorded ori2), "
+                             "nor in one that turns the block < 10 deg or straightens to > 5 deg short. Rows are "
+                             "kept; other skills are untouched. With --pause_on_attempt the look-back stops at the "
+                             "previous completion. Applied to train and val. Excludes --filter_small_rotates "
+                             "(which drops whole episodes).")
     parser.add_argument("--no_gripper", action="store_true",
                         help="(legacy) Same as --camera_config front_rgb")
     parser.add_argument("--camera_config", type=str, default=None,
@@ -220,6 +227,14 @@ def main():
                         help="Enable RGB-guided depth noise augmentation at train time")
     parser.add_argument("--depth_noise_ideal_mix", type=float, default=0.6,
                         help="Blend factor for clean vs corrupted depth (1.0=clean, 0.0=fully corrupted)")
+    parser.add_argument("--ptmap_noise", action="store_true",
+                        help="RGBD recipe, point-map calibration noise (train only; requires depth): independent "
+                             "crop per camera (sizes 213-224 px, full frame included) with K corrected exactly "
+                             "for it, +/-1%% relative noise on K (fx/fy shared, cx, cy), no rotation, depth "
+                             "dropout 0.1 per camera. Also uses each sample's own per-row K (the dataset must "
+                             "have observation.camera_intrinsics.<camera> on every row) and sets depth outside "
+                             "the point-map Z bounds to 0, as the ToyBlocks policy server does at eval. "
+                             "Excludes --add_depth_noise.")
     parser.add_argument("--logging_frequency", type=int, default=100,
                         help="Log metrics every N steps")
     parser.add_argument("--profile_steps", type=int, default=0,
@@ -403,6 +418,13 @@ def main():
     if use_depth and not args.per_cam_norm:
         args.per_cam_norm = True
 
+    if args.ptmap_noise and not use_depth:
+        parser.error("--ptmap_noise requires depth training (--depth or a depth camera_config)")
+    if args.ptmap_noise and args.add_depth_noise:
+        parser.error("--ptmap_noise and --add_depth_noise are mutually exclusive")
+    if args.target_aware_strict_rotates and args.filter_small_rotates is not None:
+        parser.error("--target_aware_strict_rotates replaces --filter_small_rotates; pass only one")
+
     # No-RGB safety: disable target/heatmap modes that require RGB
     if not use_rgb:
         if args.target_injection_mode in ("token", "timestep_concat", "target_embedding", "target_pe"):
@@ -511,6 +533,10 @@ def main():
             exp_name += f"_nojump{args.filter_joint_jumps:g}"
         if args.filter_small_rotates is not None:
             exp_name += f"_minrot{args.filter_small_rotates:g}"
+        if args.target_aware_strict_rotates:
+            exp_name += "_tarot_mr10_ss5"
+        if args.ptmap_noise:
+            exp_name += "_ptnoise"
         if args.dataset_ratio:
             exp_name += f"_ratio{args.dataset_ratio.replace(':', '-').replace(',', '-')}"
         if args.phase_sample_weights:
@@ -727,6 +753,18 @@ def main():
           --datasets.vla_data.add_depth_noise true \\
           --datasets.vla_data.depth_noise_ideal_mix {args.depth_noise_ideal_mix}"""
 
+        if args.ptmap_noise:
+            command += """ \\
+          --framework.random_crop_ratio 0.95 \\
+          --framework.random_rotation_degrees 0.0 \\
+          --datasets.vla_data.per_camera_augment true \\
+          --datasets.vla_data.crop_correct_k true \\
+          --datasets.vla_data.crop_include_full_frame true \\
+          --datasets.vla_data.intrinsics_noise 0.01 \\
+          --datasets.vla_data.depth_dropout 0.1 \\
+          --datasets.vla_data.per_row_intrinsics true \\
+          --datasets.vla_data.mask_depth_outside_ptmap_bounds true"""
+
         if args.max_episodes is not None:
             command += f""" \\
           --datasets.vla_data.max_episodes '{args.max_episodes}'"""
@@ -772,6 +810,10 @@ def main():
         if args.filter_small_rotates is not None:
             command += f""" \\
           --datasets.vla_data.filter_small_rotates {args.filter_small_rotates}"""
+
+        if args.target_aware_strict_rotates:
+            command += """ \\
+          --datasets.vla_data.target_aware_strict_rotates true"""
 
         if args.dataset_ratio:
             command += f""" \\

@@ -11,7 +11,7 @@ import math
 import random
 from collections import OrderedDict
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 from PIL import Image
@@ -39,8 +39,14 @@ from hvla.dataloader.data_loading_utils import (
     valid_row_min_max,
 )
 from hvla.dataloader.episode_filtering.filter_creation_utils import complementary_dataset_filters_from_cfg
-from hvla.dataloader.episode_filtering.dataset_filters import DatasetFilter
+from hvla.dataloader.episode_filtering.dataset_filters import (
+    DatasetFilter,
+    bad_rotate_spans_by_episode,
+    bad_rotate_start_mask,
+    scan_rotate_substeps,
+)
 from hvla.training.trainer_utils.depth_noise import DEFAULT_DEPTH_NOISE_KWARGS
+from hvla.training.trainer_utils.ptmap_depth_bounds import mask_depth_m_for_cam
 
 logger = get_logger(__name__)
 
@@ -67,6 +73,20 @@ MAX_DEPTH_M = 2.5
 # Stored intrinsics are for 1280x720; native depth/RGB are half-res (640x360, 16:9).
 RAW_INTRINSICS_REF_W = 1280
 RAW_INTRINSICS_REF_H = 720
+
+
+def scale_intrinsics_to_image_size(
+    fx: float, fy: float, cx: float, cy: float, img_size: int,
+) -> tuple[float, float, float, float]:
+    """Scale a stored K to square ``img_size`` (``per_row_intrinsics``).
+
+    Datasets store K either at the 1280x720 render or at the 640x360 video resolution; the
+    principal point tells which (cx > 500 -> 1280 wide, cy > 250 -> 720 high).
+    """
+    ref_w = RAW_INTRINSICS_REF_W if cx > 500.0 else RAW_INTRINSICS_REF_W // 2
+    ref_h = RAW_INTRINSICS_REF_H if cy > 250.0 else RAW_INTRINSICS_REF_H // 2
+    sx, sy = img_size / ref_w, img_size / ref_h
+    return fx * sx, fy * sy, cx * sx, cy * sy
 
 
 def _assert_native_16_9(native_w: int, native_h: int, cam_name: str) -> None:
@@ -860,7 +880,13 @@ class FrankaMultiModalDataset(Dataset):
                  depth_noise_guide_bits: int = DEFAULT_DEPTH_NOISE_KWARGS["guide_bits"],
                  depth_noise_diameter: int = DEFAULT_DEPTH_NOISE_KWARGS["diameter"],
                  depth_noise_ideal_mix: float = DEFAULT_DEPTH_NOISE_KWARGS["ideal_mix"],
-                 action_norm_band: str = "q01_q99"):
+                 action_norm_band: str = "q01_q99",
+                 per_row_intrinsics: bool = False,
+                 mask_depth_outside_ptmap_bounds: bool = False,
+                 per_camera_ptmap_bounds: Optional[dict] = None,
+                 ptmap_min: Optional[list] = None,
+                 ptmap_max: Optional[list] = None,
+                 target_aware_strict_rotates: bool = False):
         # root can be a single path (str/Path) or a list of paths for multi-dataset
         if isinstance(root, (list, tuple)):
             self._roots = [Path(r) for r in root]
@@ -898,6 +924,19 @@ class FrankaMultiModalDataset(Dataset):
             "diameter": int(depth_noise_diameter),
             "ideal_mix": float(depth_noise_ideal_mix),
         }
+        # per_row_intrinsics: each sample carries the K of its own parquet row (cam_name -> column).
+        self.per_row_intrinsics = bool(per_row_intrinsics) and use_depth
+        self._intrinsics_cols: dict[str, str] = {}
+        # mask_depth_outside_ptmap_bounds: depth whose Z is outside the bounds the encoder normalizes
+        # with (per camera, else the global ptmap_min/max; same defaults as ManiFlowMultiModal) is
+        # set to 0 (no measurement) instead of being clamped onto the near / far plane.
+        self.mask_depth_outside_ptmap_bounds = bool(mask_depth_outside_ptmap_bounds) and use_depth
+        self._per_camera_ptmap_bounds = dict(per_camera_ptmap_bounds or {})
+        self._ptmap_min = list(ptmap_min) if ptmap_min is not None else [-1.0, -1.0, 0.0]
+        self._ptmap_max = list(ptmap_max) if ptmap_max is not None else [1.0, 1.0, 2.5]
+        # target_aware_strict_rotates: failed rotate sub-steps never start a training window.
+        self.target_aware_strict_rotates = bool(target_aware_strict_rotates)
+        self._bad_rotate_spans: dict[int, list[tuple[float, float]]] = {}
 
         info_path = self.root / "meta" / "info.json"
         with open(info_path) as f:
@@ -1195,6 +1234,13 @@ class FrankaMultiModalDataset(Dataset):
                         f"use_depth=True but intrinsics not found in parquet or info.json for '{cam_suffix}'. "
                         f"Available parquet cols: {probe_schema.names}"
                     )
+                if self.per_row_intrinsics:
+                    if intrinsics_col not in probe_schema.names:
+                        raise ValueError(
+                            f"per_row_intrinsics=True but the parquet data has no per-row calibration column "
+                            f"{intrinsics_col!r} for {cam_name}. Available parquet cols: {probe_schema.names}"
+                        )
+                    self._intrinsics_cols[cam_name] = intrinsics_col
 
         cols_added_for_filter = set()
         for dataset_filter in self.dataset_filters:
@@ -1446,6 +1492,14 @@ class FrankaMultiModalDataset(Dataset):
                 f"inliers={len(inlier_eps)} (kept), outliers={len(outlier_eps)} (dropped), "
                 f"straddlers={len(straddler_eps)} (dropped)"
             )
+        if self.target_aware_strict_rotates:
+            # Strict: an ok sub-step must turn the block >= 10 deg, and a straighten must end <= 5 deg short.
+            substeps = scan_rotate_substeps(filter_sources, min_rotation=10.0, straighten_max_short=5.0)
+            spans = bad_rotate_spans_by_episode(substeps)
+            self._bad_rotate_spans = {ep: s for ep, s in spans.items() if ep in self._episode_groups}
+            print(f"[FrankaDataset] {split} target-aware strict rotate filter: "
+                  f"{sum(len(s) for s in self._bad_rotate_spans.values())} failed rotate sub-steps in "
+                  f"{len(self._bad_rotate_spans)} episodes (their rows never start a window)")
         if cols_added_for_filter:
             keep_cols = set(keep_cols) - cols_added_for_filter
             for ep, table in self._episode_groups.items():
@@ -1534,6 +1588,8 @@ class FrankaMultiModalDataset(Dataset):
 
         print(f"[FrankaDataset] {split} final episode IDs (up to 5): {self.episodes[:5]}")
         self._episode_groups = {ep: self._episode_groups[ep] for ep in self.episodes}
+        if self.per_row_intrinsics:
+            self._check_row_intrinsics()
 
         self._attempt_switches: dict[int, np.ndarray] = {}
         self._execute_state: dict[int, np.ndarray] = {}
@@ -1597,6 +1653,7 @@ class FrankaMultiModalDataset(Dataset):
         dropped_terminal_rows = 0
         dropped_task_rows = 0
         dropped_target_rows = 0
+        dropped_rotate_starts = 0
         # Per filtered episode: earliest index previous_index may reach back to without leaving
         # the allowed goals. Only populated when use_previous_front_frame is on.
         self._allowed_run_start: dict[int, np.ndarray] = {}
@@ -1621,6 +1678,16 @@ class FrankaMultiModalDataset(Dataset):
                     ]
                     dropped_target_rows += len(candidate_indices) - len(kept_target_indices)
                     candidate_indices = kept_target_indices
+
+            bad_spans = self._bad_rotate_spans.get(ep)
+            if bad_spans:
+                bad_start = bad_rotate_start_mask(
+                    column_to_numpy(table["timestamp"], np.float64), bad_spans, self.horizon,
+                    self._attempt_switches.get(ep) if self.pause_on_attempt else None)
+                cand = np.fromiter(candidate_indices, dtype=np.int64)
+                keep = ~bad_start[cand]
+                dropped_rotate_starts += int(cand.size - keep.sum())
+                candidate_indices = cand[keep].tolist()
 
             ep_task_filter = (self._goal_action_filter_per_root
                               or {}).get(self._episode_root.get(ep, self.root))
@@ -1674,6 +1741,11 @@ class FrankaMultiModalDataset(Dataset):
             print(f"[FrankaDataset] {split}: goal_action_filter [{desc}] "
                   f"| kept {len(self._samples)} sample starts, dropped {dropped_task_rows}{clamp_desc}")
 
+        if self.target_aware_strict_rotates:
+            n_kept = len(self._samples)
+            print(f"[FrankaDataset] {split}: target-aware rotate filter dropped {dropped_rotate_starts} sample starts "
+                  f"({100 * dropped_rotate_starts / max(n_kept + dropped_rotate_starts, 1):.1f}% of starts, "
+                  f"horizon {self.horizon})")
         print(f"[FrankaDataset] Excluding {dropped_terminal_rows} zero-padded terminal rows (action.is_valid when present; abs-only zero-action check otherwise)")
         if self._target_xy_col is not None:
             print(f"[FrankaDataset] Excluding {dropped_target_rows} rows with finite "
@@ -1953,6 +2025,45 @@ class FrankaMultiModalDataset(Dataset):
                 dtype=np.uint8,
             )
         return gray
+
+    def _check_row_intrinsics(self) -> None:
+        """Fail unless every row of every episode has a valid K (9 finite values, fx, fy > 0)
+        for every depth camera, so training never runs on missing calibration."""
+        bad: list[str] = []
+        for ep, table in self._episode_groups.items():
+            for cam_name, col in self._intrinsics_cols.items():
+                if col not in table.column_names:
+                    bad.append(f"episode {ep} ({self._episode_root.get(ep, self.root)}): no {col} column")
+                    continue
+                arr = table.column(col).combine_chunks()
+                if arr.null_count:
+                    bad.append(f"episode {ep}: {arr.null_count} rows with null {col}")
+                    continue
+                if (arr.type.list_size != 9 if pa.types.is_fixed_size_list(arr.type)
+                        else not (pc.list_value_length(arr).to_numpy() == 9).all()):
+                    bad.append(f"episode {ep}: {col} rows without 9 values")
+                    continue
+                k = column_to_numpy(table.column(col), np.float64).reshape(len(table), -1)
+                ok = np.isfinite(k).all(axis=1) & (k[:, 0] > 0) & (k[:, 4] > 0)
+                if not ok.all():
+                    bad.append(f"episode {ep}: {int((~ok).sum())} rows with invalid {col} (non-finite or fx/fy <= 0)")
+        if bad:
+            raise ValueError(
+                f"[FrankaDataset/{self.split}] missing or invalid per-row calibration in {len(bad)} "
+                f"episode/camera pairs:\n  " + "\n  ".join(bad[:10]) + ("\n  ..." if len(bad) > 10 else "")
+            )
+        print(f"[FrankaDataset/{self.split}] per-row calibration present and valid in all "
+              f"{len(self._episode_groups)} episodes for {sorted(self._intrinsics_cols)}")
+
+    def _sample_intrinsics(self, table, row: int) -> dict[str, tuple[float, float, float, float]]:
+        """(fx, fy, cx, cy) at img_size per depth camera, from this row's parquet K
+        (validated for every row at init by _check_row_intrinsics)."""
+        out = {}
+        for cam_name, col in self._intrinsics_cols.items():
+            k = np.asarray(table_cell(table, col, row), dtype=np.float32).reshape(3, 3)
+            out[cam_name] = scale_intrinsics_to_image_size(
+                float(k[0, 0]), float(k[1, 1]), float(k[0, 2]), float(k[1, 2]), self.img_size)
+        return out
 
     def _maybe_augment_depth(
         self,
@@ -2311,6 +2422,11 @@ class FrankaMultiModalDataset(Dataset):
                             images.get(rgb_key), depth_m.shape,
                         )
                         depth_m = self._maybe_augment_depth(depth_m, cam_name, rgb_gray)
+                    if self.mask_depth_outside_ptmap_bounds:
+                        depth_m = mask_depth_m_for_cam(
+                            depth_m, cam_name, self._per_camera_ptmap_bounds,
+                            ptmap_min=self._ptmap_min, ptmap_max=self._ptmap_max,
+                        )
                     depth_maps[cam_name] = depth_m
 
         return {
@@ -2321,7 +2437,8 @@ class FrankaMultiModalDataset(Dataset):
             "target_xy": target_xy,
             "target_heatmap": target_heatmap,
             "depth_maps": depth_maps,
-            "intrinsics": self._intrinsics if self.use_depth else {},
+            "intrinsics": ((self._sample_intrinsics(table, start) if self.per_row_intrinsics else self._intrinsics)
+                           if self.use_depth else {}),
         }
 
 
@@ -2347,21 +2464,94 @@ class JointImageAugment:
 
     def __init__(self, img_size: int = 224, min_crop_ratio: float = 0.95,
                  rotation_degrees: float = 5.0,
-                 color_jitter: Optional[dict] = None) -> None:
+                 color_jitter: Optional[dict] = None,
+                 per_camera: bool = False,
+                 correct_k: bool = False,
+                 k_noise: float = 0.0,
+                 depth_dropout: "float | dict[str, float]" = 0.0,
+                 full_frame_crop: bool = False) -> None:
         self.img_size = int(img_size)
         self.min_crop_ratio = float(min_crop_ratio)
         self.rotation_degrees = float(rotation_degrees)
         self.color_jitter = T.ColorJitter(**(color_jitter or DEFAULT_COLOR_JITTER))
+        # Point-map noise (--ptmap_noise; all off by default): independent crop per camera with K
+        # corrected exactly for it (instead of aug_H_inv), relative K noise, per-camera depth dropout,
+        # and crop sizes that include the full frame.
+        self.per_camera = bool(per_camera)
+        self.correct_k = bool(correct_k)
+        self.k_noise = float(k_noise)
+        self.depth_dropout = (
+            {str(k): float(v) for k, v in depth_dropout.items()}
+            if isinstance(depth_dropout, dict) else float(depth_dropout)
+        )
+        self.full_frame_crop = bool(full_frame_crop)
+        if self.correct_k and self.rotation_degrees != 0.0:
+            raise ValueError("correct_k corrects K for the crop only; it needs rotation_degrees=0")
+        if self.per_camera and not self.correct_k:
+            raise ValueError("per_camera geometry needs correct_k (aug_H_inv is per sample)")
+
+    def depth_dropout_for(self, cam: str) -> float:
+        if isinstance(self.depth_dropout, dict):
+            return self.depth_dropout.get(cam, 0.0)
+        return self.depth_dropout
 
     def sample(self) -> tuple[int, int, int, float]:
-        """Draw (top, left, crop_size, angle) once for one sample."""
-        crop_ratio = random.uniform(self.min_crop_ratio, 1.0)
-        crop_size = max(1, min(self.img_size, int(self.img_size * crop_ratio)))
+        """Draw (top, left, crop_size, angle) once for one sample.
+
+        With ``full_frame_crop`` the crop size is a uniform integer in
+        [round(img_size * min_crop_ratio), img_size], so the full frame is exactly as likely as
+        every other size.
+        """
+        if self.full_frame_crop:
+            min_crop_size = max(1, min(self.img_size, int(round(self.img_size * self.min_crop_ratio))))
+            crop_size = random.randint(min_crop_size, self.img_size)
+        else:
+            crop_ratio = random.uniform(self.min_crop_ratio, 1.0)
+            crop_size = max(1, min(self.img_size, int(self.img_size * crop_ratio)))
         margin = self.img_size - crop_size
         return (random.randint(0, margin),
                 random.randint(0, margin),
                 crop_size,
                 random.uniform(-self.rotation_degrees, self.rotation_degrees))
+
+    def sample_cameras(self, cams: Sequence[str]) -> dict[str, dict]:
+        """Per-camera draws for one sample: {cam: {"geom", "drop_depth", "k_eps"}}.
+
+        Geometry is shared across cameras unless ``per_camera``. Depth dropout and the K noise
+        (e_f shared by fx/fy, e_cx, e_cy) are drawn per camera, and only when enabled, so with
+        the defaults this consumes the RNG exactly like a single :meth:`sample` call.
+        """
+        shared = None if self.per_camera else self.sample()
+        out = {}
+        for cam in cams:
+            n = self.k_noise
+            p_drop = self.depth_dropout_for(cam)
+            out[cam] = {
+                "geom": self.sample() if self.per_camera else shared,
+                "drop_depth": p_drop > 0 and random.random() < p_drop,
+                "k_eps": ((random.uniform(-n, n), random.uniform(-n, n), random.uniform(-n, n))
+                          if n > 0 else (0.0, 0.0, 0.0)),
+            }
+        return out
+
+    def apply_k(self, k: Sequence[float], cam_params: dict) -> tuple[float, float, float, float]:
+        """Sample K (fx, fy, cx, cy) at img_size -> K handed to the point map.
+
+        1. ``correct_k``: exact K for the crop (pixel-centre convention of
+           :meth:`obtain_warping_matrix`).
+        2. ``k_noise``: fx, fy scaled by the same (1 + e_f), which keeps the anamorphic
+           fy/fx; cx, cy scaled by independent (1 + e_cx), (1 + e_cy).
+        With both off, K is returned unchanged.
+        """
+        fx, fy, cx, cy = (float(v) for v in k)
+        if self.correct_k:
+            top, left, crop_size, _ = cam_params["geom"]
+            s = self.img_size / crop_size
+            fx, fy = fx * s, fy * s
+            cx = (cx - left) * s + (s - 1) / 2
+            cy = (cy - top) * s + (s - 1) / 2
+        e_f, e_cx, e_cy = cam_params["k_eps"]
+        return fx * (1 + e_f), fy * (1 + e_f), cx * (1 + e_cx), cy * (1 + e_cy)
 
     def _geometric(self, img: torch.Tensor, params: tuple[int, int, int, float],
                    nearest: bool = False) -> torch.Tensor:
@@ -2435,8 +2625,11 @@ def franka_multimodal_collate_fn(batch: list[dict],
     if depth_cameras is None:
         depth_cameras = ["front_camera", "gripper_camera"]
 
-    # One geometry draw per SAMPLE (not per batch), replayed on every modality below.
-    aug_params = [augment.sample() for _ in batch] if augment is not None else None
+    # One geometry draw per SAMPLE (not per batch), replayed on every modality below and shared by
+    # both cameras, unless per_camera (--ptmap_noise): then each camera of a sample has its own draw,
+    # and the prev / target crops and the heatmap use the front camera's.
+    aug_params = ([augment.sample_cameras(["front_camera", "gripper_camera"]) for _ in batch]
+                  if augment is not None else None)
 
     obs: dict = {}
     for cam_name in rgb_cameras:
@@ -2447,7 +2640,7 @@ def franka_multimodal_collate_fn(batch: list[dict],
             img = s["images"].get(cam_key)
             rgb = _pil_to_tensor(img) if img is not None else torch.zeros(3, 224, 224)
             rgb_list.append(rgb if aug_params is None
-                            else augment.apply_rgb(rgb, aug_params[i]))
+                            else augment.apply_rgb(rgb, aug_params[i][cam_name]["geom"]))
         obs[f"{short}_rgb"] = torch.stack(rgb_list).unsqueeze(1)  # [B,1,3,224,224]
 
     if use_previous_front_frame:
@@ -2456,7 +2649,7 @@ def franka_multimodal_collate_fn(batch: list[dict],
             img = s["images"].get("previous_front_frame")
             prev = _pil_to_tensor(img) if img is not None else torch.zeros(3, 224, 224)
             prev_rgb_list.append(prev if aug_params is None
-                                 else augment.apply_rgb(prev, aug_params[i]))
+                                 else augment.apply_rgb(prev, aug_params[i]["front_camera"]["geom"]))
         obs["prev_front_rgb"] = torch.stack(prev_rgb_list).unsqueeze(1)
 
     if use_target_front_crop >= 0:
@@ -2464,7 +2657,7 @@ def franka_multimodal_collate_fn(batch: list[dict],
         for i, s in enumerate(batch):
             crop = _pil_to_tensor(s["images"].get("target_front_crop"))
             crop_list.append(crop if aug_params is None
-                             else augment.apply_rgb(crop, aug_params[i]))
+                             else augment.apply_rgb(crop, aug_params[i]["front_camera"]["geom"]))
         obs["target_front_crop_rgb"] = torch.stack(crop_list).unsqueeze(1)
 
     if include_ptmap:
@@ -2479,21 +2672,29 @@ def franka_multimodal_collate_fn(batch: list[dict],
                     dm = s.get("depth_maps", {})
                     depth = (torch.from_numpy(dm[cam_name]) if cam_name in dm
                              else torch.zeros(224, 224))
-                    depth_list.append(depth if aug_params is None
-                                      else augment.apply_depth(depth, aug_params[i]))
+                    if aug_params is not None:
+                        cp = aug_params[i][cam_name]
+                        depth = (torch.zeros_like(depth) if cp["drop_depth"]
+                                 else augment.apply_depth(depth, cp["geom"]))
+                    depth_list.append(depth)
                 obs[f"{short}_depth"] = torch.stack(depth_list).unsqueeze(1).unsqueeze(2)  # [B,1,1,H,W]
 
-            intrinsics = batch[0].get("intrinsics", {})
-            K_list = []
-            for cam in depth_cameras:
-                if cam in intrinsics:
-                    K_list.append(torch.tensor(intrinsics[cam], dtype=torch.float32))
-                else:
-                    K_list.append(torch.zeros(4, dtype=torch.float32))
-            K = torch.stack(K_list)  # [n_cams, 4]
-            K_batch = K.unsqueeze(0).expand(B, -1, -1).clone()  # original K
-            if aug_params is not None:  # per-sample H^-1: un-project each pixel along its source pixel's ray
-                H_inv = torch.stack([augment.obtain_warping_matrix(p) for p in aug_params])  # [B, 3, 3]
+            # Per-sample K (with per_row_intrinsics each sample carries its own row's calibration;
+            # otherwise every sample has the dataset's K). apply_k returns K unchanged unless
+            # crop_correct_k / intrinsics_noise are on.
+            K_batch = torch.zeros(B, len(depth_cameras), 4, dtype=torch.float32)
+            for i, s in enumerate(batch):
+                intrinsics = s.get("intrinsics", {})
+                for j, cam in enumerate(depth_cameras):
+                    if cam in intrinsics:
+                        k = intrinsics[cam]
+                        if aug_params is not None:
+                            k = augment.apply_k(k, aug_params[i][cam])
+                        K_batch[i, j] = torch.tensor(k, dtype=torch.float32)
+            if aug_params is not None and not augment.correct_k:
+                # per-sample H^-1: un-project each pixel along its source pixel's ray
+                H_inv = torch.stack([augment.obtain_warping_matrix(p["front_camera"]["geom"])
+                                     for p in aug_params])  # [B, 3, 3]
                 obs["aug_H_inv"] = H_inv.unsqueeze(1)  # [B, 1, 3, 3]
             obs["camera_intrinsics"] = K_batch.unsqueeze(1)  # [B, 1, n_cams, 4]
         else:
@@ -2520,7 +2721,7 @@ def franka_multimodal_collate_fn(batch: list[dict],
         for i, s in enumerate(batch):
             hm = torch.from_numpy(s["target_heatmap"])
             hm_list.append(hm if aug_params is None
-                           else augment.apply_heatmap(hm, aug_params[i]))
+                           else augment.apply_heatmap(hm, aug_params[i]["front_camera"]["geom"]))
         obs["target_heatmap"] = torch.stack(hm_list).unsqueeze(1)  # [B, 1, 3, 224, 224]
 
     action = torch.from_numpy(np.stack([s["action"] for s in batch]))  # [B,T,9]
@@ -2550,6 +2751,15 @@ def build_franka_multimodal_dataloader(cfg):
     val_ratio = float(getattr(dcfg, "val_ratio", 0.01))
     use_depth = bool(getattr(dcfg, "use_depth", False))
     add_depth_noise = bool(getattr(dcfg, "add_depth_noise", False))
+    per_row_intrinsics = bool(getattr(dcfg, "per_row_intrinsics", False))
+    mask_depth_outside_ptmap_bounds = bool(getattr(dcfg, "mask_depth_outside_ptmap_bounds", False))
+    target_aware_strict_rotates = bool(getattr(dcfg, "target_aware_strict_rotates", False))
+    # Point-map bounds as the encoder sees them (for mask_depth_outside_ptmap_bounds).
+    from omegaconf import OmegaConf as _OC
+    _pcb = getattr(cfg.framework, "per_camera_ptmap_bounds", None)
+    per_camera_ptmap_bounds = (_OC.to_container(_pcb, resolve=True) if _OC.is_config(_pcb) else _pcb) or None
+    ptmap_min = list(getattr(cfg.framework, "ptmap_min", None) or [-1.0, -1.0, 0.0])
+    ptmap_max = list(getattr(cfg.framework, "ptmap_max", None) or [1.0, 1.0, 2.5])
     depth_noise_sigma_color_rgb = float(
         getattr(dcfg, "depth_noise_sigma_color_rgb", DEFAULT_DEPTH_NOISE_KWARGS["sigma_color_rgb"])
     )
@@ -2703,6 +2913,12 @@ def build_franka_multimodal_dataloader(cfg):
                                        front_cam_key=front_cam_key,
                                        gripper_cam_key=gripper_cam_key,
                                        action_norm_band=action_norm_band,
+                                       per_row_intrinsics=per_row_intrinsics,
+                                       mask_depth_outside_ptmap_bounds=mask_depth_outside_ptmap_bounds,
+                                       per_camera_ptmap_bounds=per_camera_ptmap_bounds,
+                                       ptmap_min=ptmap_min,
+                                       ptmap_max=ptmap_max,
+                                       target_aware_strict_rotates=target_aware_strict_rotates,
     )
 
 
@@ -2744,6 +2960,12 @@ def build_franka_multimodal_dataloader(cfg):
                                      front_cam_key=front_cam_key,
                                      gripper_cam_key=gripper_cam_key,
                                      action_norm_band=action_norm_band,
+                                     per_row_intrinsics=per_row_intrinsics,
+                                     mask_depth_outside_ptmap_bounds=mask_depth_outside_ptmap_bounds,
+                                     per_camera_ptmap_bounds=per_camera_ptmap_bounds,
+                                     ptmap_min=ptmap_min,
+                                     ptmap_max=ptmap_max,
+                                     target_aware_strict_rotates=target_aware_strict_rotates,
     )
 
     collate = partial(franka_multimodal_collate_fn, include_ptmap=include_ptmap,
@@ -2760,6 +2982,13 @@ def build_franka_multimodal_dataloader(cfg):
         min_crop_ratio=float(getattr(cfg.framework, "random_crop_ratio", 0.95)),
         rotation_degrees=float(getattr(cfg.framework, "random_rotation_degrees", 5.0)),
         color_jitter={k: float(v) for k, v in _cj.items()} if _cj is not None else None,
+        # --ptmap_noise options (off when unset). They are read from datasets.vla_data, not
+        # framework, so they never reach the policy server's framework-key check.
+        per_camera=bool(getattr(dcfg, "per_camera_augment", False)),
+        correct_k=bool(getattr(dcfg, "crop_correct_k", False)),
+        k_noise=float(getattr(dcfg, "intrinsics_noise", 0.0) or 0.0),
+        depth_dropout=float(getattr(dcfg, "depth_dropout", 0.0) or 0.0),
+        full_frame_crop=bool(getattr(dcfg, "crop_include_full_frame", False)),
     )
 
     # Persist dataset metadata into config so saved runs can be reconstructed.
