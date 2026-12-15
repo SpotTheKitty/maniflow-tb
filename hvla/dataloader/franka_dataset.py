@@ -39,7 +39,12 @@ from hvla.dataloader.data_loading_utils import (
     valid_row_min_max,
 )
 from hvla.dataloader.episode_filtering.filter_creation_utils import complementary_dataset_filters_from_cfg
-from hvla.dataloader.episode_filtering.dataset_filters import DatasetFilter
+from hvla.dataloader.episode_filtering.dataset_filters import (
+    DatasetFilter,
+    bad_rotate_spans_by_episode,
+    bad_rotate_start_mask,
+    scan_rotate_substeps,
+)
 from hvla.training.trainer_utils.depth_noise import DEFAULT_DEPTH_NOISE_KWARGS
 
 logger = get_logger(__name__)
@@ -860,7 +865,8 @@ class FrankaMultiModalDataset(Dataset):
                  depth_noise_guide_bits: int = DEFAULT_DEPTH_NOISE_KWARGS["guide_bits"],
                  depth_noise_diameter: int = DEFAULT_DEPTH_NOISE_KWARGS["diameter"],
                  depth_noise_ideal_mix: float = DEFAULT_DEPTH_NOISE_KWARGS["ideal_mix"],
-                 action_norm_band: str = "q01_q99"):
+                 action_norm_band: str = "q01_q99",
+                 target_aware_strict_rotates: bool = False):
         # root can be a single path (str/Path) or a list of paths for multi-dataset
         if isinstance(root, (list, tuple)):
             self._roots = [Path(r) for r in root]
@@ -898,6 +904,9 @@ class FrankaMultiModalDataset(Dataset):
             "diameter": int(depth_noise_diameter),
             "ideal_mix": float(depth_noise_ideal_mix),
         }
+        # target_aware_strict_rotates: failed rotate sub-steps never start a training window.
+        self.target_aware_strict_rotates = bool(target_aware_strict_rotates)
+        self._bad_rotate_spans: dict[int, list[tuple[float, float]]] = {}
 
         info_path = self.root / "meta" / "info.json"
         with open(info_path) as f:
@@ -1446,6 +1455,14 @@ class FrankaMultiModalDataset(Dataset):
                 f"inliers={len(inlier_eps)} (kept), outliers={len(outlier_eps)} (dropped), "
                 f"straddlers={len(straddler_eps)} (dropped)"
             )
+        if self.target_aware_strict_rotates:
+            # Strict: an ok sub-step must turn the block >= 10 deg, and a straighten must end <= 5 deg short.
+            substeps = scan_rotate_substeps(filter_sources, min_rotation=10.0, straighten_max_short=5.0)
+            spans = bad_rotate_spans_by_episode(substeps)
+            self._bad_rotate_spans = {ep: s for ep, s in spans.items() if ep in self._episode_groups}
+            print(f"[FrankaDataset] {split} target-aware strict rotate filter: "
+                  f"{sum(len(s) for s in self._bad_rotate_spans.values())} failed rotate sub-steps in "
+                  f"{len(self._bad_rotate_spans)} episodes (their rows never start a window)")
         if cols_added_for_filter:
             keep_cols = set(keep_cols) - cols_added_for_filter
             for ep, table in self._episode_groups.items():
@@ -1597,6 +1614,7 @@ class FrankaMultiModalDataset(Dataset):
         dropped_terminal_rows = 0
         dropped_task_rows = 0
         dropped_target_rows = 0
+        dropped_rotate_starts = 0
         # Per filtered episode: earliest index previous_index may reach back to without leaving
         # the allowed goals. Only populated when use_previous_front_frame is on.
         self._allowed_run_start: dict[int, np.ndarray] = {}
@@ -1621,6 +1639,16 @@ class FrankaMultiModalDataset(Dataset):
                     ]
                     dropped_target_rows += len(candidate_indices) - len(kept_target_indices)
                     candidate_indices = kept_target_indices
+
+            bad_spans = self._bad_rotate_spans.get(ep)
+            if bad_spans:
+                bad_start = bad_rotate_start_mask(
+                    column_to_numpy(table["timestamp"], np.float64), bad_spans, self.horizon,
+                    self._attempt_switches.get(ep) if self.pause_on_attempt else None)
+                cand = np.fromiter(candidate_indices, dtype=np.int64)
+                keep = ~bad_start[cand]
+                dropped_rotate_starts += int(cand.size - keep.sum())
+                candidate_indices = cand[keep].tolist()
 
             ep_task_filter = (self._goal_action_filter_per_root
                               or {}).get(self._episode_root.get(ep, self.root))
@@ -1674,6 +1702,11 @@ class FrankaMultiModalDataset(Dataset):
             print(f"[FrankaDataset] {split}: goal_action_filter [{desc}] "
                   f"| kept {len(self._samples)} sample starts, dropped {dropped_task_rows}{clamp_desc}")
 
+        if self.target_aware_strict_rotates:
+            n_kept = len(self._samples)
+            print(f"[FrankaDataset] {split}: target-aware rotate filter dropped {dropped_rotate_starts} sample starts "
+                  f"({100 * dropped_rotate_starts / max(n_kept + dropped_rotate_starts, 1):.1f}% of starts, "
+                  f"horizon {self.horizon})")
         print(f"[FrankaDataset] Excluding {dropped_terminal_rows} zero-padded terminal rows (action.is_valid when present; abs-only zero-action check otherwise)")
         if self._target_xy_col is not None:
             print(f"[FrankaDataset] Excluding {dropped_target_rows} rows with finite "
@@ -2550,6 +2583,7 @@ def build_franka_multimodal_dataloader(cfg):
     val_ratio = float(getattr(dcfg, "val_ratio", 0.01))
     use_depth = bool(getattr(dcfg, "use_depth", False))
     add_depth_noise = bool(getattr(dcfg, "add_depth_noise", False))
+    target_aware_strict_rotates = bool(getattr(dcfg, "target_aware_strict_rotates", False))
     depth_noise_sigma_color_rgb = float(
         getattr(dcfg, "depth_noise_sigma_color_rgb", DEFAULT_DEPTH_NOISE_KWARGS["sigma_color_rgb"])
     )
@@ -2703,6 +2737,7 @@ def build_franka_multimodal_dataloader(cfg):
                                        front_cam_key=front_cam_key,
                                        gripper_cam_key=gripper_cam_key,
                                        action_norm_band=action_norm_band,
+                                       target_aware_strict_rotates=target_aware_strict_rotates,
     )
 
 
@@ -2744,6 +2779,7 @@ def build_franka_multimodal_dataloader(cfg):
                                      front_cam_key=front_cam_key,
                                      gripper_cam_key=gripper_cam_key,
                                      action_norm_band=action_norm_band,
+                                     target_aware_strict_rotates=target_aware_strict_rotates,
     )
 
     collate = partial(franka_multimodal_collate_fn, include_ptmap=include_ptmap,

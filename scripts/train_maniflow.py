@@ -173,6 +173,13 @@ def main():
     parser.add_argument("--filter_small_rotates", type=float, nargs="?", const=10.0, default=None, metavar="DEG",
                         help="Drop episodes with any rotate cycle that turns the block less than DEG about z "
                              "(failed rotate attempts). Bare flag uses 10. Applied to train and val.")
+    parser.add_argument("--target_aware_strict_rotates", action="store_true",
+                        help="Never start a training window in a failed rotate sub-step (aborted approach, missed "
+                             "grasp, partial turn, wrong target, a command that never reaches its recorded ori2), "
+                             "nor in one that turns the block < 10 deg or straightens to > 5 deg short. Rows are "
+                             "kept; other skills are untouched. With --pause_on_attempt the look-back stops at the "
+                             "previous completion. Applied to train and val. Excludes --filter_small_rotates "
+                             "(which drops whole episodes).")
     parser.add_argument("--no_gripper", action="store_true",
                         help="(legacy) Same as --camera_config front_rgb")
     parser.add_argument("--camera_config", type=str, default=None,
@@ -403,6 +410,9 @@ def main():
     if use_depth and not args.per_cam_norm:
         args.per_cam_norm = True
 
+    if args.target_aware_strict_rotates and args.filter_small_rotates is not None:
+        parser.error("--target_aware_strict_rotates replaces --filter_small_rotates; pass only one")
+
     # No-RGB safety: disable target/heatmap modes that require RGB
     if not use_rgb:
         if args.target_injection_mode in ("token", "timestep_concat", "target_embedding", "target_pe"):
@@ -511,6 +521,8 @@ def main():
             exp_name += f"_nojump{args.filter_joint_jumps:g}"
         if args.filter_small_rotates is not None:
             exp_name += f"_minrot{args.filter_small_rotates:g}"
+        if args.target_aware_strict_rotates:
+            exp_name += "_tarot_mr10_ss5"
         if args.dataset_ratio:
             exp_name += f"_ratio{args.dataset_ratio.replace(':', '-').replace(',', '-')}"
         if args.phase_sample_weights:
@@ -772,6 +784,10 @@ def main():
         if args.filter_small_rotates is not None:
             command += f""" \\
           --datasets.vla_data.filter_small_rotates {args.filter_small_rotates}"""
+
+        if args.target_aware_strict_rotates:
+            command += """ \\
+          --datasets.vla_data.target_aware_strict_rotates true"""
 
         if args.dataset_ratio:
             command += f""" \\
