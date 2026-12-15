@@ -79,6 +79,10 @@ python scripts/train_maniflow.py \
   --max_episodes 5000 --depth --depth_rg8 rg8_55_224
 ```
 
+For the RGBD recipe, add `--ptmap_noise`: point-map calibration noise during training (per-camera crops with
+exactly corrected intrinsics, ±1 % intrinsics noise, depth dropout). It reads each frame's own intrinsics from
+`observation.camera_intrinsics.<camera>`, which ToyBlocks datasets record, and stops at startup if a row has none.
+
 `scripts/train_maniflow.py` uses all visible GPUs by default (`--num_gpus_per_node`). For several nodes, run it on
 every node with the same flags plus `--num_nodes N --node_rank R --master_addr <node 0> --run_id <name>`.
 `--resume <run_id>` continues a run from its latest checkpoint. `python scripts/train_maniflow.py --help` lists all
