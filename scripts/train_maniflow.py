@@ -227,6 +227,14 @@ def main():
                         help="Enable RGB-guided depth noise augmentation at train time")
     parser.add_argument("--depth_noise_ideal_mix", type=float, default=0.6,
                         help="Blend factor for clean vs corrupted depth (1.0=clean, 0.0=fully corrupted)")
+    parser.add_argument("--ptmap_noise", action="store_true",
+                        help="RGBD recipe, point-map calibration noise (train only; requires depth): independent "
+                             "crop per camera (sizes 213-224 px, full frame included) with K corrected exactly "
+                             "for it, +/-1%% relative noise on K (fx/fy shared, cx, cy), no rotation, depth "
+                             "dropout 0.1 per camera. Also uses each sample's own per-row K (the dataset must "
+                             "have observation.camera_intrinsics.<camera> on every row) and sets depth outside "
+                             "the point-map Z bounds to 0, as the ToyBlocks policy server does at eval. "
+                             "Excludes --add_depth_noise.")
     parser.add_argument("--logging_frequency", type=int, default=100,
                         help="Log metrics every N steps")
     parser.add_argument("--profile_steps", type=int, default=0,
@@ -410,6 +418,10 @@ def main():
     if use_depth and not args.per_cam_norm:
         args.per_cam_norm = True
 
+    if args.ptmap_noise and not use_depth:
+        parser.error("--ptmap_noise requires depth training (--depth or a depth camera_config)")
+    if args.ptmap_noise and args.add_depth_noise:
+        parser.error("--ptmap_noise and --add_depth_noise are mutually exclusive")
     if args.target_aware_strict_rotates and args.filter_small_rotates is not None:
         parser.error("--target_aware_strict_rotates replaces --filter_small_rotates; pass only one")
 
@@ -523,6 +535,8 @@ def main():
             exp_name += f"_minrot{args.filter_small_rotates:g}"
         if args.target_aware_strict_rotates:
             exp_name += "_tarot_mr10_ss5"
+        if args.ptmap_noise:
+            exp_name += "_ptnoise"
         if args.dataset_ratio:
             exp_name += f"_ratio{args.dataset_ratio.replace(':', '-').replace(',', '-')}"
         if args.phase_sample_weights:
@@ -738,6 +752,18 @@ def main():
             command += f""" \\
           --datasets.vla_data.add_depth_noise true \\
           --datasets.vla_data.depth_noise_ideal_mix {args.depth_noise_ideal_mix}"""
+
+        if args.ptmap_noise:
+            command += """ \\
+          --framework.random_crop_ratio 0.95 \\
+          --framework.random_rotation_degrees 0.0 \\
+          --datasets.vla_data.per_camera_augment true \\
+          --datasets.vla_data.crop_correct_k true \\
+          --datasets.vla_data.crop_include_full_frame true \\
+          --datasets.vla_data.intrinsics_noise 0.01 \\
+          --datasets.vla_data.depth_dropout 0.1 \\
+          --datasets.vla_data.per_row_intrinsics true \\
+          --datasets.vla_data.mask_depth_outside_ptmap_bounds true"""
 
         if args.max_episodes is not None:
             command += f""" \\
