@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/toyblocks_logo.png" alt="ToyBlocks" width="720">
+  <img src="https://raw.githubusercontent.com/allenai/ToyBlocks/main/ToyBlocksLogo_new.svg" alt="ToyBlocks" width="720">
 </p>
 
 # ManiFlow Training
