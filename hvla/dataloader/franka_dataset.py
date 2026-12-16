@@ -56,6 +56,10 @@ GRIPPER_CAM_KEY = "observation.images.gripper_camera"
 DEPTH_FRONT_KEY = "observation.depth.front_camera"
 DEPTH_GRIPPER_KEY = "observation.depth.gripper_camera"
 
+#: Columns the gripper action can be trained from: the binary close command, or the raw commanded
+#: finger_joint target in rad (0 open; partial and full closes keep their value).
+GRIPPER_ACTION_KEYS = ("action.gripper_position", "action.gripper_raw")
+
 DEFAULT_COLOR_JITTER = {"brightness": 0.3, "contrast": 0.4, "saturation": 0.5, "hue": 0.08}
 
 
@@ -886,7 +890,8 @@ class FrankaMultiModalDataset(Dataset):
                  per_camera_ptmap_bounds: Optional[dict] = None,
                  ptmap_min: Optional[list] = None,
                  ptmap_max: Optional[list] = None,
-                 target_aware_strict_rotates: bool = False):
+                 target_aware_strict_rotates: bool = False,
+                 gripper_action_key: str = "action.gripper_position"):
         # root can be a single path (str/Path) or a list of paths for multi-dataset
         if isinstance(root, (list, tuple)):
             self._roots = [Path(r) for r in root]
@@ -1104,6 +1109,13 @@ class FrankaMultiModalDataset(Dataset):
                 raise ValueError(f"Unsupported action mode in data loading: {action_mode}")
             print(f"USING action.{self.action_identifier} ACTIONS")
 
+        if gripper_action_key not in GRIPPER_ACTION_KEYS:
+            raise ValueError(f"gripper_action_key must be one of {GRIPPER_ACTION_KEYS}, got {gripper_action_key!r}")
+        # Column trained as the gripper action: the binary close command, or the raw commanded
+        # finger_joint target (rad). Skill-phase labels keep reading the binary column.
+        self.gripper_action_key = gripper_action_key
+        print(f"USING {gripper_action_key} as the gripper action")
+
         self.freeze_on_goal_change = freeze_on_goal_change
         self.pause_on_attempt = pause_on_attempt
         self.use_previous_front_frame = use_previous_front_frame
@@ -1144,13 +1156,15 @@ class FrankaMultiModalDataset(Dataset):
             keep_cols.extend(self.custom_action_keys)
         else:
             keep_cols.extend([f"action.{self.action_identifier}", "action.gripper_position"])
+            if self.gripper_action_key != "action.gripper_position":
+                keep_cols.append(self.gripper_action_key)
 
         if "action.is_valid" in probe_schema.names:
             keep_cols.append("action.is_valid")
         if self.custom_action_keys:
             self._action_check_cols = list(self.custom_action_keys) + ["action.gripper_position", "action.pd_mode"]
         else:
-            self._action_check_cols = [f"action.{self.action_identifier}", "action.gripper_position", "action.pd_mode"]
+            self._action_check_cols = [f"action.{self.action_identifier}", self.gripper_action_key, "action.pd_mode"]
 
         _WRENCH_COL = "observation.state.wrench"
         if self.use_ft:
@@ -1345,8 +1359,8 @@ class FrankaMultiModalDataset(Dataset):
             self.train_data_stats["actions_min"] = np.array(self.stats[f"action.{self.action_identifier}"]['q01']).astype(np.float32)
             self.train_data_stats["actions_denominator"] = np.maximum(actions_max - self.train_data_stats["actions_min"], 1e-6).astype(np.float32)
 
-            action_gripper_max = np.float32(self.stats['action.gripper_position']['q99'])
-            self.train_data_stats["actions_gripper_min"] = np.float32(self.stats['action.gripper_position']['q01'])
+            action_gripper_max = np.float32(self.stats[self.gripper_action_key]['q99'])
+            self.train_data_stats["actions_gripper_min"] = np.float32(self.stats[self.gripper_action_key]['q01'])
             self.train_data_stats["actions_gripper_denominator"] = np.maximum(action_gripper_max - self.train_data_stats["actions_gripper_min"], 1e-6).astype(np.float32)
 
             self.train_data_stats["actions_pd_mode_min"] = -1.0
@@ -2222,7 +2236,7 @@ class FrankaMultiModalDataset(Dataset):
         else:
             action_col = f"action.{self.action_identifier}"
             action = table_f32_slice(table, action_col, start, end)
-            action_gripper = table_f32_slice(table, "action.gripper_position", start, end)
+            action_gripper = table_f32_slice(table, self.gripper_action_key, start, end)
             if action_gripper.ndim > 1:
                 action_gripper = action_gripper.reshape(action_gripper.shape[0], -1)[:, 0]
             action = pad_repeat_last(action, pad_len)
@@ -2236,7 +2250,7 @@ class FrankaMultiModalDataset(Dataset):
                     src = int(switches[idx])
                     local = src - start
                     row = table_f32_slice(table, action_col, src, src + 1).reshape(-1)
-                    grip = table_f32_slice(table, "action.gripper_position", src, src + 1).reshape(-1)[:1]
+                    grip = table_f32_slice(table, self.gripper_action_key, src, src + 1).reshape(-1)[:1]
                     action = np.array(action, copy=True)
                     action_gripper = np.array(action_gripper, copy=True)
                     action[local:] = row
@@ -2307,7 +2321,7 @@ class FrankaMultiModalDataset(Dataset):
                     if goal_changed:
                         hold_idx = max(0, start - 1)
                         hold_row = table_f32_slice(table, f"action.{self.action_identifier}", hold_idx, hold_idx + 1)
-                        hold_gripper = table_f32_slice(table, "action.gripper_position", hold_idx, hold_idx + 1).reshape(-1)[:1]
+                        hold_gripper = table_f32_slice(table, self.gripper_action_key, hold_idx, hold_idx + 1).reshape(-1)[:1]
                         if self.use_normalization:
                             hold_row = (hold_row - self.train_data_stats["actions_min"]) / self.train_data_stats["actions_denominator"]
                             hold_row = np.clip(2 * hold_row - 1.0, -1.0, 1.0)
@@ -2789,6 +2803,7 @@ def build_franka_multimodal_dataloader(cfg):
     lookback_weights_spec = _format_lookback_weights(_parse_lookback_weights(previous_front_frame_lookback_weights))
     freeze_on_goal_change = bool(getattr(dcfg, "freeze_on_goal_change", False))
     pause_on_attempt = bool(getattr(dcfg, "pause_on_attempt", False))
+    gripper_action_key = str(getattr(dcfg, "gripper_action_key", "action.gripper_position"))
     include_ptmap = bool(getattr(dcfg, "include_ptmap", True))
     if use_depth:
         include_ptmap = True
@@ -2897,6 +2912,7 @@ def build_franka_multimodal_dataloader(cfg):
                                        previous_front_frame_lookback_weights=(previous_front_frame_lookback_weights),
                                        freeze_on_goal_change=freeze_on_goal_change,
                                        pause_on_attempt=pause_on_attempt,
+                                       gripper_action_key=gripper_action_key,
                                        use_target_front_crop=use_target_front_crop,
                                        max_episodes=max_episodes,
                                        dataset_filter=train_filters,
@@ -2944,6 +2960,7 @@ def build_franka_multimodal_dataloader(cfg):
                                      previous_front_frame_lookback_weights=(previous_front_frame_lookback_weights),
                                      freeze_on_goal_change=freeze_on_goal_change,
                                      pause_on_attempt=pause_on_attempt,
+                                     gripper_action_key=gripper_action_key,
                                      use_target_front_crop=use_target_front_crop,
                                      max_episodes=max_episodes,
                                      dataset_filter=val_filters,
@@ -2995,6 +3012,8 @@ def build_franka_multimodal_dataloader(cfg):
     cfg.datasets.vla_data.previous_front_frame_lookback_weights = lookback_weights_spec
     cfg.datasets.vla_data.freeze_on_goal_change = freeze_on_goal_change
     cfg.datasets.vla_data.pause_on_attempt = pause_on_attempt
+    # serving reads it to send the gripper action as a binary command or a raw finger target
+    cfg.datasets.vla_data.gripper_action_key = gripper_action_key
     # Persist split metadata into config so inference scripts can reconstruct val episodes
     from omegaconf import OmegaConf
     if hasattr(cfg, "framework"):

@@ -277,6 +277,10 @@ def main():
                         choices=["q01_q99", "valid_min_max"],
                         help="Arm-action normalization band: q01_q99 (stats.json quantiles; clips the "
                              "outer 1%% of labels) or valid_min_max (min/max over action.is_valid rows; no clipping)")
+    parser.add_argument("--gripper_action_key", type=str, default="action.gripper_position",
+                        choices=["action.gripper_position", "action.gripper_raw"],
+                        help="Gripper action column: action.gripper_position (binary close command) or "
+                             "action.gripper_raw (commanded finger_joint target in rad, unnormalized)")
     parser.add_argument("--zero_state", action="store_true",
                         help="Zero out the state vector (no proprioception info, keeps state_dim for architecture)")
     parser.add_argument("--ft", action="store_true",
@@ -788,6 +792,10 @@ def main():
         if args.action_norm_band != "q01_q99":
             command += f""" \\
           --datasets.vla_data.action_norm_band {args.action_norm_band}"""
+
+        if args.gripper_action_key != "action.gripper_position":
+            command += f""" \\
+          --datasets.vla_data.gripper_action_key {args.gripper_action_key}"""
 
         if args.action_keys:
             ak_csv = ",".join(args.action_keys)
