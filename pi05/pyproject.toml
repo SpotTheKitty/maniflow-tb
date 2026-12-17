@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pi05-subtask"
+version = "0.1.0"
+description = "openpi pi05 (PyTorch) with pi0.5-style subtask prediction"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+license = "Apache-2.0"  # the repository's LICENSE
+dependencies = [
+    # Install openpi from a source checkout first (see README): uv pip install -e <openpi>
+    "openpi",
+    "torch==2.7.1",
+    "transformers==4.53.2",
+    "numpy>=1.22.4,<2",
+    "tyro>=0.9.5",
+    "wandb>=0.19.1",
+    "websockets",
+    "filelock",
+    "pillow",
+    "einops",
+    "av",
+    # Newer releases are built against numpy 2 / newer torch.
+    "pyarrow>=15,<21",
+    "torchcodec<0.6",
+    "ml-dtypes<0.6",
+    "pandas<3",
+    "opencv-python-headless<4.12",
+]
+
+[tool.setuptools]
+packages = ["pi05_subtask", "pi05_subtask.data", "pi05_subtask.tools"]
+
+[tool.uv]
+override-dependencies = ["numpy<2"]
