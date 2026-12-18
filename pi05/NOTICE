@@ -1,0 +1,8 @@
+This project builds on openpi (https://github.com/Physical-Intelligence/openpi),
+Copyright Physical Intelligence, licensed under the Apache License, Version 2.0.
+It imports openpi at runtime and patches its pi0/pi05 PyTorch model, data loader
+and config registry; no openpi source is redistributed here.
+
+The pi05 base model weights derive from PaliGemma / Gemma and are subject to the
+Gemma Terms of Use (https://ai.google.dev/gemma/terms); see openpi's
+LICENSE_GEMMA.txt.

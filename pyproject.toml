@@ -46,6 +46,7 @@ exclude = [
     "*.pyo",
     "**bar**",
     "hvla/config",
+    "pi05*",  # separate package with its own pyproject (pi05/)
 ]
 
 [tool.black]

@@ -1,0 +1,16 @@
+__pycache__/
+*.py[co]
+*.egg-info/
+build/
+dist/
+.venv/
+uv.lock
+.vscode/
+.idea/
+.DS_Store
+wandb/
+checkpoints/
+openpi_cache/
+assets/
+# The repository's top-level .gitignore ignores every data/ directory; keep this package's data/ module.
+!pi05_subtask/data/

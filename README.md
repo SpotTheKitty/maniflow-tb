@@ -112,6 +112,13 @@ hf download allenai/maniflow-tb --local-dir maniflow-tb
 Its model card's results use `--expert-timeout-scale 3.0`; with the default 30 s episode limit most episodes time out
 before the task is finished.
 
+## pi05 with subtask prediction
+
+[pi05/](pi05/README.md) trains [openpi](https://github.com/Physical-Intelligence/openpi)'s pi05 (PyTorch) on the
+same ToyBlocks datasets. Before its actions, the model predicts a short language subtask such as
+`pick at 175, 269`. The directory holds its own package, `pi05_subtask`, with training, a held-out offline eval
+and an openpi websocket policy server. It needs its own environment (see its README) and does not change `hvla`.
+
 ## License
 
 This code is released under the [Apache License 2.0](LICENSE).
