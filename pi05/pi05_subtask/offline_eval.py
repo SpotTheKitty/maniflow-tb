@@ -292,6 +292,8 @@ class Args:
     device: str | None = None
     # Checkpoint from an --action-only (openpi PI0Pytorch baseline) run.
     action_only: bool = False
+    # Checkpoint trained with --use-delta-joint-actions: its predictions are deltas (AbsoluteActions adds the state).
+    use_delta_joint_actions: bool = False
 
 
 def main(args: Args) -> None:
@@ -308,6 +310,7 @@ def main(args: Args) -> None:
         pytorch_compile_mode=None,
         use_table_crop=args.use_table_crop,
         action_only=args.action_only,
+        use_delta_joint_actions=args.use_delta_joint_actions,
     )
     _cfg.install(config, max_subtask_tokens=args.max_subtask_tokens, action_only=args.action_only)
     ckpt = pathlib.Path(args.checkpoint_dir)

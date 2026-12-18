@@ -154,7 +154,7 @@ python -m pi05_subtask.offline_eval \
 ```
 
 This runs the same eval as during training on a saved checkpoint, with more windows (default 1024).
-`--holdout-frac` and `--action-horizon` must match training. Each window is scored twice:
+`--holdout-frac`, `--action-horizon` and `--use-delta-joint-actions` must match training. Each window is scored twice:
 once with the model's own predicted subtask and once with the ground-truth subtask. The results are written
 to `<checkpoint>/eval_offline_val/`.
 

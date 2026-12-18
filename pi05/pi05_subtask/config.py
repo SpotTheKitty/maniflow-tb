@@ -142,6 +142,10 @@ class ToyBlocksSubtaskDataConfig(_config.DataConfigFactory):
         stats = merge_norm_stats(roots, use_delta_joint_actions=self.use_delta_joint_actions)
         log.info("Merged norm stats from %d datasets", len(roots))
         if self.use_delta_joint_actions:
+            # The chunk-delta stats read the caches and their sample index, which a first run has not built yet.
+            for root, cache_dir in zip(roots, ds_cfg.cache_dirs, strict=True):
+                toyblocks_cache.ensure_cache(root, cache_dir)
+                _bsd.build_sample_index(cache_dir, ds_cfg)
             arm = chunk_delta_arm_stats(ds_cfg)
             log.info("Joint delta stats over %d-step chunks: q01=%s q99=%s", ds_cfg.action_horizon, arm.q01, arm.q99)
             stats = with_chunk_delta_arm_stats(stats, arm)
